@@ -83,6 +83,18 @@ def main() -> None:
     )
     parser.add_argument("--actor-fraction", default=None, help="idem para o actor")
     parser.add_argument(
+        "--role",
+        choices=("all", "learner", "actor"),
+        default="all",
+        help="all: tudo nesta máquina (uma GPU). Com duas 5080: 'learner' no PC do learner e 'actor' "
+        "(serviço simulado + bridge + actor) no PC do actor",
+    )
+    parser.add_argument(
+        "--deployment",
+        default=DEPLOYMENT,
+        help="YAML de deployment (duas 5080: configs/stage2/deployments/two_5080_dryrun.yaml)",
+    )
+    parser.add_argument(
         "--keep-artifacts",
         action="store_true",
         help="não apaga, no fim, o checkpoint e os buffers do Stage 2 criados pelo ensaio",
@@ -99,7 +111,10 @@ def main() -> None:
     from vla_precision.config.loader import load_config
     from vla_precision.data import paths as vla_paths
 
-    cfg = load_config(TASK, deployment=DEPLOYMENT).config
+    deployment = args.deployment
+    run_learner = args.role in ("all", "learner")
+    run_actor = args.role in ("all", "actor")
+    cfg = load_config(TASK, deployment=deployment).config
     data_dir = vla_paths.experiment_data_dir(cfg)
     artifacts = [
         vla_paths.stage2_checkpoint_dir(cfg),
@@ -107,8 +122,10 @@ def main() -> None:
         data_dir / "initial_buffer",
         data_dir / "initial_buffer_warmup",
     ]
+    # No papel 'actor', o train_data/ é a pasta do learner (sshfs), que o learner já pode ter criado:
+    # quem confere e limpa os artefatos é o papel 'learner'.
     occupied = [path for path in artifacts if path.exists() and any(f.is_file() for f in path.rglob("*"))]
-    if occupied:
+    if occupied and run_learner:
         print("Já existem artefatos de um treino do Stage 2 (o ensaio não roda por cima deles):")
         for path in occupied:
             print(f"  {path}")
@@ -116,7 +133,7 @@ def main() -> None:
         sys.exit(1)
     run_dir = ROOT / "results" / "dry_run" / datetime.now().strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
-    common = ["--config", TASK, "--deployment", DEPLOYMENT]
+    common = ["--config", TASK, "--deployment", deployment]
     python = sys.executable
 
     def env_for(fraction: str | None) -> dict:
@@ -157,25 +174,29 @@ def main() -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
 
-    print("Subindo os processos...")
-    start("service", [python, "src/vla_precision/robotics/servers/widowx/service.py", "--fake", "--no-keyboard"])
-    time.sleep(3)
-    start("bridge", [python, "main.py", "--stage", "stage2", "--mode", "robot-agent-bridge", *common])
-    start("learner", [python, "main.py", "--stage", "stage2", "--mode", "train", "--role", "learner", *common],
-          env_for(args.learner_fraction))
-    # O actor só sobe depois que o learner publica os pesos iniciais. Antes disso, o learner ainda tem
-    # o modelo inteiro na GPU (ele só tira o PaliGemma depois de carregar), e os dois juntos não cabem.
-    print("  esperando o learner ficar pronto (Initial Actor parameters published)...")
-    learner_log = run_dir / "learner.log"
-    deadline = time.time() + 900
-    while "Initial Actor parameters published" not in learner_log.read_text(errors="replace"):
-        if not alive("learner") or time.time() > deadline:
-            print("  o learner caiu ou não ficou pronto em 15 min; veja o learner.log")
-            stop_all()
-            sys.exit(1)
-        time.sleep(5)
-    start("actor", [python, "main.py", "--stage", "stage2", "--mode", "train", "--role", "actor", *common],
-          env_for(args.actor_fraction))
+    print(f"Subindo os processos (papel: {args.role}, deployment: {deployment})...")
+    if run_actor:
+        start("service", [python, "src/vla_precision/robotics/servers/widowx/service.py", "--fake", "--no-keyboard"])
+        time.sleep(3)
+        start("bridge", [python, "main.py", "--stage", "stage2", "--mode", "robot-agent-bridge", *common])
+    if run_learner:
+        start("learner", [python, "main.py", "--stage", "stage2", "--mode", "train", "--role", "learner", *common],
+              env_for(args.learner_fraction))
+    if args.role == "all":
+        # Numa GPU só, o actor sobe depois que o learner publica os pesos iniciais (antes disso, a GPU
+        # ainda está cheia com o learner carregando). Em dois PCs, o próprio actor espera o learner.
+        print("  esperando o learner ficar pronto (Initial Actor parameters published)...")
+        learner_log = run_dir / "learner.log"
+        deadline = time.time() + 900
+        while "Initial Actor parameters published" not in learner_log.read_text(errors="replace"):
+            if not alive("learner") or time.time() > deadline:
+                print("  o learner caiu ou não ficou pronto em 15 min; veja o learner.log")
+                stop_all()
+                sys.exit(1)
+            time.sleep(5)
+    if run_actor:
+        start("actor", [python, "main.py", "--stage", "stage2", "--mode", "train", "--role", "actor", *common],
+              env_for(args.actor_fraction))
 
     peaks = {name: 0 for name in processes}
     corrections_sent = 0
@@ -189,14 +210,15 @@ def main() -> None:
                 break
             # Um erro na parte principal pode deixar o processo vivo (outras threads seguram ele),
             # mas parado. Por isso também procura um Traceback no fim de cada log.
-            crashed = [name for name in ("learner", "actor") if "Traceback (most recent call last)" in log_tail(name)]
+            crashed = [name for name in ("learner", "actor") if name in processes
+                       and "Traceback (most recent call last)" in log_tail(name)]
             if crashed:
                 print(f"\nErro (Traceback) no log de: {', '.join(crashed)}. Veja o log em {run_dir}.")
                 break
             usage = gpu_memory_by_pid()
             for name, proc in processes.items():
                 peaks[name] = max(peaks[name], usage.get(proc.pid, 0))
-            if time.time() >= next_intervention:
+            if run_actor and time.time() >= next_intervention:
                 try:
                     requests.post(SERVICE_URL + "intervention", json={"enabled": True}, timeout=5)
                     time.sleep(args.intervention_seconds)
@@ -218,20 +240,24 @@ def main() -> None:
     finally:
         print("\nEncerrando os processos...")
         stop_all()
-        if not args.keep_artifacts:
+        if run_learner and not args.keep_artifacts:
             for path in artifacts:
                 if path.exists():
                     shutil.rmtree(path)
                     print(f"  apagado (artefato do ensaio): {path}")
 
-    learner_log = (run_dir / "learner.log").read_text(errors="replace")
+    learner_path = run_dir / "learner.log"
+    learner_log = learner_path.read_text(errors="replace") if learner_path.exists() else ""
     trained = "Critic warmup" in learner_log or "Learner updates" in learner_log
     total = gpu_total_mib()
     print("\n===================== Resumo do ensaio =====================")
     print(f"  Pico de memória de GPU: actor {peaks.get('actor', 0)} MiB | learner {peaks.get('learner', 0)} MiB "
           f"| soma {peaks.get('actor', 0) + peaks.get('learner', 0)} MiB" + (f" | GPU {total} MiB" if total else ""))
     print(f"  Intervenções simuladas: {corrections_sent} (cada uma gera ~{max(1, int(args.intervention_seconds / 0.5))} chunks corrigidos)")
-    print(f"  O learner chegou a treinar? {'sim' if trained else 'NÃO (veja Buffer status / Correction N/32 no learner.log)'}")
+    if run_learner:
+        print(f"  O learner chegou a treinar? {'sim' if trained else 'NÃO (veja Buffer status / Correction N/32 no learner.log)'}")
+    else:
+        print("  (o learner roda no outro PC: veja o resumo de lá)")
     print(f"  Logs: {run_dir}")
     print("  Me mande este resumo e, se algo falhou, o fim do log do processo que caiu.")
 

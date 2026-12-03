@@ -234,9 +234,9 @@ def build_learner_runtime(resolved: ResolvedConfig) -> LearnerRuntime:
         sample_observation=observation_space.sample(),
         sample_action=action_space.sample(),
         train_config=train_config,
-        # O learner só roda o action expert sobre o cache de contexto: o PaliGemma (~5,5 GB) nunca vai
-        # para a GPU dele. Ver integrations/openpi/learner_weights.py e docs/widowx.md (T6, D9).
-        drop_unused_paligemma=True,
+        # O learner só roda o action expert sobre o cache de contexto: com isto ligado, o PaliGemma
+        # (~5,5 GB) não vai para a GPU dele. Ver integrations/openpi/learner_weights.py e docs/widowx.md.
+        drop_unused_paligemma=cfg.learner.drop_unused_paligemma,
     )
     layout = checkpoint_layout(cfg)
     agent, manager, resumed_step = prepare_agent(agent, cfg, layout)

@@ -1,0 +1,85 @@
+# ENSAIO SEM ROBÔ EM DUAS 5080 (docs/widowx.md, T6 com duas GPUs). Igual ao single_wxai_dryrun.yaml, mas:
+# - PC do learner (pixel-station-2): só o learner;
+# - PC do actor (a outra 5080): serviço --fake + robot-agent-bridge com câmeras simuladas + actor.
+# O train_data/ do PC do actor é a pasta do PC do learner montada por sshfs (README_WIDOWX.md).
+# Os processos dos dois PCs carregam este mesmo arquivo.
+
+# Server: GPU do Actor (a 5080 do PC do actor).
+actor:
+  cuda_visible_devices: "0"
+  # Ninguém marca sucesso (. .) no ensaio: os episódios terminam pelo max_episode_length.
+  completion_detection_enabled: false
+
+# Server: GPU do Learner (a 5080 da pixel-station-2, sozinha). Lote 32, como no YAML da task.
+learner:
+  cuda_visible_devices: "0"
+  # false: o learner carrega o modelo inteiro e o checkpoint do Stage 2 sai completo. Se o learner
+  # ficar sem memória, mude para true (aí o checkpoint sai sem o PaliGemma; ver D9).
+  drop_unused_paligemma: false
+
+# Server: GPUs do pré-processamento (Replay e Context).
+preprocess:
+  cuda_visible_devices: "0"
+
+# Server: Pasta local do dataset (null = baixa do Hugging Face).
+data:
+  lerobot_root: null
+
+# Robot: Endereço do serviço do WidowX (roda na mesma máquina do robot-agent-bridge).
+robot:
+  server_url: http://127.0.0.1:5002/
+  options:
+    # Sem Enter a cada episódio: o ensaio roda sozinho.
+    wait_for_operator: false
+
+# Robot: Câmeras RealSense, uma por slot do modelo (task.image_keys).
+cameras:
+  capture_mode: sync
+  display_image: false
+  devices:
+    # cam_high do Stage 1. ⚠️ Confirmar que é a mesma câmera que gravou observation.images.env.
+    base_0_rgb:
+      driver: fake  # câmera simulada (robotics/cameras/fake.py)
+      serial_number: "944122073060"
+      width: 640
+      height: 480
+      fps: 30
+      options:
+        # Estica para 224x224 como o cliente do Stage 1 (o dataset não tem faixas pretas).
+        resize: stretch
+    # cam_wrist do Stage 1 (observation.images.wrist).
+    left_wrist_0_rgb:
+      driver: fake  # câmera simulada (robotics/cameras/fake.py)
+      serial_number: "243322072096"
+      width: 640
+      height: 480
+      fps: 30
+      options:
+        # Estica para 224x224 como o cliente do Stage 1 (o dataset não tem faixas pretas).
+        resize: stretch
+
+# Shared: AgentLace (Actor <-> Learner) e Pyro (Actor <-> robot-agent-bridge).
+network:
+  # IP da pixel-station-2 (o PC do learner) no Wi-Fi do lab, a rede comum aos dois PCs.
+  learner_host: 192.168.7.8
+  trainer_port: 3335
+  data_port: 3336
+  # No ensaio, o serviço e o bridge simulados rodam no PC do actor.
+  environment_host: 127.0.0.1
+  environment_bind_host: 0.0.0.0
+  environment_port: 50001
+
+# Shared: Runtime paths.
+paths:
+  train_data_root: ./train_data
+  checkpoint_root: ./checkpoints
+  # Também guarda a cópia do dataset convertida para LeRobot v3.0.
+  cache_root: ./.cache
+  output_root: ./results
+  openpi_assets_root: ./assets
+  critic_resnet10_params_path: ./assets/resnet10_params.pkl
+
+# Server: o ensaio não salva checkpoint do Stage 2. O learner roda sem o PaliGemma (não usado nele), e o
+# checkpoint ainda não sabe repor esses pesos ao ser carregado (docs/widowx.md, T6 / D9).
+checkpoint:
+  save_interval: 100000000

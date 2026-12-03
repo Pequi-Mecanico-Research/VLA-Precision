@@ -9,6 +9,8 @@ actor:
 # Server: GPU do Learner.
 learner:
   cuda_visible_devices: "0"
+  # Actor e learner na mesma 5080: o learner não carrega o PaliGemma (não usado nele). Ver D9.
+  drop_unused_paligemma: true
 
 # Server: GPUs do pré-processamento (Replay e Context).
 preprocess:

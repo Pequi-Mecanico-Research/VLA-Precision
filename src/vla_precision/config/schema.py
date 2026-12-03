@@ -389,6 +389,10 @@ class LearnerRuntimeConfig:
     prefetch_queue_size: int = 2
     prefetch_max_inflight_per_kind: int = 2
     prefetch_to_device: bool = True
+    # true: o learner não carrega na GPU os pesos do PaliGemma, que ele nunca usa (economiza ~5,5 GB no
+    # pi05). Necessário com actor e learner na mesma GPU de 16 GB. O checkpoint do Stage 2 sai sem esses
+    # pesos (ver docs/widowx.md, D9). false: comportamento original (checkpoint completo).
+    drop_unused_paligemma: bool = False
 
 
 @dataclass(frozen=True)

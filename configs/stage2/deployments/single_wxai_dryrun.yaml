@@ -14,6 +14,13 @@ actor:
 # Server: GPU do Learner.
 learner:
   cuda_visible_devices: "0"
+  # Actor e learner na mesma 5080: o learner não carrega o PaliGemma (não usado nele). Ver D9.
+  drop_unused_paligemma: true
+  # Teste de memória na 5080 (T6): com 32, o learner fica sem memória na 1ª atualização do crítico;
+  # com 16, passa de 7,1 GB e também não cabe ao lado do actor.
+  batch_size: 8
+  # Não guardar lotes já prontos na GPU (eles ficam na CPU até a hora de usar).
+  prefetch_to_device: false
 
 # Server: GPUs do pré-processamento (Replay e Context).
 preprocess:
